@@ -47,7 +47,7 @@ fn uefiMain() std.os.uefi.Status {
     const support = @import("uefi_run.zig");
     support.begin();
     const firmware = support.firmware() orelse return support.finish("SKIP firmware files missing");
-    var device = adreno.Device.openWith(support.allocator(), .{ .firmware = firmware, .hooks = support.hooks() }) catch |err| {
+    var device = adreno.Device.openWith(support.allocator(), .{ .firmware = firmware, .hooks = support.hooks(), .monitor = support.secureMonitor() }) catch |err| {
         say("open: {s}\n", .{@errorName(err)});
         return support.finish("SKIP no-adreno-device");
     };

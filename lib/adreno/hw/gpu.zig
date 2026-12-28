@@ -217,14 +217,11 @@ pub fn hardwareInit() void {
 }
 
 /// The two secure calls made at every start. A call that is not available is skipped.
-pub var last_sip_status: u64 = 0;
 
-pub fn secureCalls() Error!bool {
-    const query = smc.call(.{ 0x42000601, 0x1, 0x02000c1b, 0, 0, 0, 0 });
-    last_sip_status = query.x0;
+pub fn secureCalls(monitor: *smc.Monitor) Error!bool {
+    const query = monitor.call(.{ 0x42000601, 0x1, 0x02000c1b, 0, 0, 0, 0 });
     if (query.x0 != 0 or query.x1 != 1) return false;
-    const result = smc.call(.{ 0x42000c1b, 0x4, 0xffff0000, 0xffffffff, 0xffffffff, 0xffffffff, 0 });
-    last_sip_status = result.x0;
+    const result = monitor.call(.{ 0x42000c1b, 0x4, 0xffff0000, 0xffffffff, 0xffffffff, 0xffffffff, 0 });
     if (result.x0 != 0) return error.SecureCall;
     return true;
 }

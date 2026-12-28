@@ -34,11 +34,11 @@ pub const writes = [_]Write{
 };
 
 pub fn read(entry: Write) u32 {
-    return mmio.read32(entry.base + entry.offset);
+    return mmio.read(u32, entry.base + entry.offset);
 }
 
 pub fn apply() void {
-    for (writes) |entry| mmio.write32(entry.base + entry.offset, entry.value);
+    for (writes) |entry| mmio.write(u32, entry.base + entry.offset, entry.value);
 }
 
 /// Writes saved values back, in reverse order.
@@ -46,6 +46,6 @@ pub fn restore(saved: *const [writes.len]u32) void {
     var index: usize = writes.len;
     while (index > 0) {
         index -= 1;
-        mmio.write32(writes[index].base + writes[index].offset, saved[index]);
+        mmio.write(u32, writes[index].base + writes[index].offset, saved[index]);
     }
 }

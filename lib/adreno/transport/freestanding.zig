@@ -9,12 +9,6 @@ const Error = @import("../transport.zig").Error;
 
 pub const Options = session_module.Options;
 
-/// True after the secure world saw a zap call, also when open failed. Reset the system before another OS starts.
-pub const secureStateDirty = session_module.secureStateDirty;
-
-var live: session_module.Session = undefined;
-var is_open = false;
-
 fn mapped(err: session_module.Error) Error {
     return switch (err) {
         error.NoDevice => error.NoDevice,
@@ -30,16 +24,12 @@ pub const Transport = struct {
     session: *session_module.Session,
 
     pub fn open(gpa: std.mem.Allocator, options: Options) Error!Transport {
-        if (is_open) return error.Busy;
-        live = .{ .options = options, .gpa = gpa, .gmu_builder = undefined, .kernel_builder = undefined, .ring = undefined };
-        live.start() catch |err| return mapped(err);
-        is_open = true;
-        return .{ .session = &live };
+        const session = session_module.Session.create(gpa, options) catch |err| return mapped(err);
+        return .{ .session = session };
     }
 
     pub fn close(self: *Transport) void {
-        self.session.stop();
-        is_open = false;
+        self.session.destroy();
     }
 
     pub fn closeHandle(self: *Transport, handle: u32) Error!void {

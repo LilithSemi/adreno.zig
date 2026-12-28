@@ -9,8 +9,14 @@ var out: ?*std.Io.Writer = null;
 var log_file: ?*std.os.uefi.protocol.File = null;
 var volume_root: ?*std.os.uefi.protocol.File = null;
 
-var heap_buffer: [2 * 1024 * 1024]u8 align(4096) = undefined;
+var heap_buffer: [32 * 1024 * 1024]u8 align(4096) = undefined;
 var heap_state: std.heap.FixedBufferAllocator = .init(&heap_buffer);
+
+var monitor: adreno.smc.Monitor = .{ .trace = traceSmc };
+
+pub fn secureMonitor() *adreno.smc.Monitor {
+    return &monitor;
+}
 
 var gmu_buffer: [96 * 1024]u8 align(4) = undefined;
 var sqe_buffer: [80 * 1024]u8 align(4) = undefined;
@@ -31,7 +37,7 @@ pub fn begin() void {
     const root = file_system.openVolume() catch return;
     volume_root = root;
     log_file = root.open(std.unicode.utf8ToUtf16LeStringLiteral("\\EFI\\adreno\\log.txt"), .read_write_create, .{}) catch null;
-    adreno.smc.trace = traceSmc;
+
 }
 
 /// Prints to the console and appends to the log file, flushing after each line.
@@ -94,6 +100,6 @@ pub fn finish(result: []const u8) std.os.uefi.Status {
     if (log_file) |file| file.close() catch {};
     log_file = null;
     if (std.os.uefi.system_table.boot_services) |boot| boot.stall(5_000_000) catch {};
-    if (adreno.session.secureStateDirty()) std.os.uefi.system_table.runtime_services.resetSystem(.cold, .success, null);
+    if (monitor.dirty) std.os.uefi.system_table.runtime_services.resetSystem(.cold, .success, null);
     return .success;
 }

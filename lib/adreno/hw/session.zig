@@ -13,6 +13,7 @@ const pagetable = @import("pagetable.zig");
 const rscc = @import("rscc.zig");
 const smmu = @import("smmu.zig");
 const timer = @import("timer.zig");
+const smc = @import("smc.zig");
 const zap = @import("zap.zig");
 
 pub const Firmware = struct {
@@ -24,11 +25,13 @@ pub const Firmware = struct {
 pub const Hooks = struct {
     /// Receives progress lines.
     log: ?*const fn ([]const u8) void = null,
-    /// Tells whether the zap carve-out is mapped. Without it the carve-out is written unchecked.
+    /// Tells whether the zap carve-out is mapped. The zap load needs it.
     carve_out_mapped: ?*const fn (address: u64) bool = null,
 };
 
 pub const Options = struct {
+    /// Secure monitor state. The caller owns it and keeps it after the session closes, so it can reset the system.
+    monitor: *smc.Monitor,
     firmware: Firmware,
     hooks: Hooks = .{},
 };
@@ -47,23 +50,19 @@ pub const Buffer = struct {
     address: u64 = 0,
 };
 
-var gmu_pages: [4200]pagetable.Page align(pagetable.page_size) = undefined;
-var kernel_tables: [256]pagetable.Page align(pagetable.page_size) = undefined;
-var k_memptrs: [4096]u8 align(4096) = undefined;
-var k_ring: [gpu.ring_bytes]u8 align(4096) = undefined;
-var k_sqe: [gpu.sqe_bytes]u8 align(4096) = undefined;
-var k_shadow: [4096]u8 align(4096) = undefined;
-var k_reglist: [gpu.reglist_bytes]u8 align(4096) = undefined;
-var k_ib: [4096]u8 align(4096) = undefined;
-var k_data: [4096]u8 align(4096) = undefined;
-/// Set once the secure world saw a PAS call. It outlives the session, so every exit path can reset the system.
-var secure_dirty = false;
-
-pub fn secureStateDirty() bool {
-    return secure_dirty;
-}
-
-var zap_metadata: [8192]u8 align(4096) = undefined;
+/// Memory the hardware reads or writes. It is page aligned and stays in place while the session lives.
+const Memory = struct {
+    gmu_pages: [4200]pagetable.Page align(pagetable.page_size),
+    kernel_tables: [256]pagetable.Page align(pagetable.page_size),
+    memptrs: [4096]u8 align(4096),
+    ring: [gpu.ring_bytes]u8 align(4096),
+    sqe: [gpu.sqe_bytes]u8 align(4096),
+    shadow: [4096]u8 align(4096),
+    reglist: [gpu.reglist_bytes]u8 align(4096),
+    ib: [4096]u8 align(4096),
+    data: [4096]u8 align(4096),
+    zap_metadata: [8192]u8 align(4096),
+};
 
 const Progress = struct {
     cx_on: bool = false,
@@ -79,6 +78,7 @@ const Progress = struct {
 pub const Session = struct {
     options: Options,
     gpa: std.mem.Allocator,
+    memory: *Memory,
     gmu_builder: pagetable.Builder,
     kernel_builder: pagetable.Builder,
     ring: gpu.Ring,
@@ -97,40 +97,67 @@ pub const Session = struct {
         hook(std.fmt.bufPrint(&line, format, args) catch return);
     }
 
-    fn memptrs() *[1024]u32 {
-        return @ptrCast(&k_memptrs);
+    fn memptrs(self: *Session) *[1024]u32 {
+        return @ptrCast(&self.memory.memptrs);
+    }
+
+    /// Allocates a session and powers the GPU. The monitor in `options` records secure world
+    /// calls, also when this fails.
+    pub fn create(gpa: std.mem.Allocator, options: Options) Error!*Session {
+        const session = gpa.create(Session) catch return error.OutOfMemory;
+        errdefer gpa.destroy(session);
+        const memory = gpa.create(Memory) catch return error.OutOfMemory;
+        errdefer gpa.destroy(memory);
+        session.* = .{
+            .options = options,
+            .gpa = gpa,
+            .memory = memory,
+            .gmu_builder = undefined,
+            .kernel_builder = undefined,
+            .ring = undefined,
+        };
+        try session.start();
+        return session;
+    }
+
+    /// Stops the GPU and frees the session.
+    pub fn destroy(self: *Session) void {
+        self.unwind();
+        const gpa = self.gpa;
+        gpa.destroy(self.memory);
+        gpa.destroy(self);
     }
 
     /// Powers the GPU and brings the command processor to the running state.
-    pub fn start(self: *Session) Error!void {
-        self.start_inner() catch |err| {
+    fn start(self: *Session) Error!void {
+        self.startInner() catch |err| {
             self.unwind();
             return err;
         };
     }
 
-    fn start_inner(self: *Session) Error!void {
+    fn startInner(self: *Session) Error!void {
         const firmware = self.options.firmware;
         if (!cx.cfgAhbRunning() or !cx.pll1Pristine()) return error.NoDevice;
 
-        self.gmu_builder = pagetable.Builder.init(&gmu_pages, @intFromPtr(&gmu_pages)) catch return error.OutOfMemory;
-        self.kernel_builder = pagetable.Builder.init(&kernel_tables, @intFromPtr(&kernel_tables)) catch return error.OutOfMemory;
+        self.gmu_builder = pagetable.Builder.init(&self.memory.gmu_pages, @intFromPtr(&self.memory.gmu_pages)) catch return error.OutOfMemory;
+        self.kernel_builder = pagetable.Builder.init(&self.memory.kernel_tables, @intFromPtr(&self.memory.kernel_tables)) catch return error.OutOfMemory;
         try self.buildGmuTable(firmware.gmu);
-        gpu.mapKernel(&self.kernel_builder, .{ .memptrs = &k_memptrs, .ring = &k_ring, .sqe = &k_sqe, .shadow = &k_shadow, .reglist = &k_reglist, .ib = &k_ib, .data = &k_data }) catch return error.OutOfMemory;
-        gpu.loadSqe(&k_sqe, firmware.sqe) catch return error.BadFirmware;
-        gpu.fillRegisterList(@ptrCast(&k_reglist));
-        @memset(&k_memptrs, 0);
-        @memset(&k_ring, 0);
-        @memset(&k_shadow, 0);
-        @memset(&k_ib, 0);
-        @memset(&k_data, 0);
-        memptrs()[gpu.memptrs_fence / 4] = 0xffff_ff00;
-        memptrs()[gpu.memptrs_bv_fence / 4] = 0xffff_ff00;
-        for ([_][]const u8{ &k_memptrs, &k_ring, &k_sqe, &k_shadow, &k_reglist, &k_ib, &k_data }) |region| {
+        gpu.mapKernel(&self.kernel_builder, .{ .memptrs = &self.memory.memptrs, .ring = &self.memory.ring, .sqe = &self.memory.sqe, .shadow = &self.memory.shadow, .reglist = &self.memory.reglist, .ib = &self.memory.ib, .data = &self.memory.data }) catch return error.OutOfMemory;
+        gpu.loadSqe(&self.memory.sqe, firmware.sqe) catch return error.BadFirmware;
+        gpu.fillRegisterList(@ptrCast(&self.memory.reglist));
+        @memset(&self.memory.memptrs, 0);
+        @memset(&self.memory.ring, 0);
+        @memset(&self.memory.shadow, 0);
+        @memset(&self.memory.ib, 0);
+        @memset(&self.memory.data, 0);
+        self.memptrs()[gpu.memptrs_fence / 4] = 0xffff_ff00;
+        self.memptrs()[gpu.memptrs_bv_fence / 4] = 0xffff_ff00;
+        for ([_][]const u8{ &self.memory.memptrs, &self.memory.ring, &self.memory.sqe, &self.memory.shadow, &self.memory.reglist, &self.memory.ib, &self.memory.data }) |region| {
             cache.cleanRange(@intFromPtr(region.ptr), region.len);
         }
         self.cleanTables();
-        self.ring = .{ .words = @ptrCast(&k_ring), .shadow = @ptrCast(&k_shadow) };
+        self.ring = .{ .words = @ptrCast(&self.memory.ring), .shadow = @ptrCast(&self.memory.shadow) };
 
         self.log("clocks and cx power", .{});
         cx.configure();
@@ -190,12 +217,11 @@ pub const Session = struct {
         }
         const table = builder.pageAt(gmu.hfi_table) orelse return error.BadFirmware;
         gmu.initQueueTable(@ptrCast(@alignCast(table)));
-        cache.cleanRange(@intFromPtr(&gmu_pages), @sizeOf(@TypeOf(gmu_pages)));
+        cache.cleanRange(@intFromPtr(&self.memory.gmu_pages), @sizeOf(@TypeOf(self.memory.gmu_pages)));
     }
 
     fn cleanTables(self: *Session) void {
-        _ = self;
-        cache.cleanRange(@intFromPtr(&kernel_tables), @sizeOf(@TypeOf(kernel_tables)));
+        cache.cleanRange(@intFromPtr(&self.memory.kernel_tables), @sizeOf(@TypeOf(self.memory.kernel_tables)));
     }
 
     fn startHfi(self: *Session) Error!void {
@@ -229,13 +255,13 @@ pub const Session = struct {
 
     fn startGpu(self: *Session) Error!void {
         gpu.hardwareInit();
-        _ = gpu.secureCalls() catch return error.Hardware;
+        _ = gpu.secureCalls(self.options.monitor) catch return error.Hardware;
         gpu.programCp();
         gpu.emitMeInit(&self.ring);
         self.ring.kick() catch return error.Timeout;
         self.ring.idle() catch return error.Timeout;
 
-        if (secure_dirty) {
+        if (self.options.monitor.dirty) {
             gpu.emitSecureExit(&self.ring);
             self.ring.kick() catch return error.Timeout;
             self.ring.idle() catch return error.Timeout;
@@ -243,16 +269,16 @@ pub const Session = struct {
         }
         const plan = zap.plan(self.options.firmware.zap, 0x1000) catch return error.BadFirmware;
         const size = zap.metadataSize(self.options.firmware.zap, plan);
-        if (size > zap_metadata.len) return error.BadFirmware;
+        if (size > self.memory.zap_metadata.len) return error.BadFirmware;
         const mapped = self.options.hooks.carve_out_mapped orelse return error.Unsupported;
         if (!mapped(zap_region)) return error.Hardware;
-        @memset(&zap_metadata, 0);
-        zap.writeMetadata(self.options.firmware.zap, plan, &zap_metadata);
-        secure_dirty = true;
-        zap.prepare(@intFromPtr(&zap_metadata), size, zap_region, plan) catch return error.Hardware;
+        @memset(&self.memory.zap_metadata, 0);
+        zap.writeMetadata(self.options.firmware.zap, plan, &self.memory.zap_metadata);
+        self.options.monitor.dirty = true;
+        zap.prepare(self.options.monitor, @intFromPtr(&self.memory.zap_metadata), size, zap_region, plan) catch return error.Hardware;
         zap.loadSegments(self.options.firmware.zap, plan, zap_region);
         cache.cleanRange(zap_region, 0x1000);
-        _ = zap.authenticate() catch return error.Hardware;
+        _ = zap.authenticate(self.options.monitor) catch return error.Hardware;
         self.progress.zap_loaded = true;
 
         gpu.emitSecureExit(&self.ring);
@@ -264,10 +290,6 @@ pub const Session = struct {
         return cx.gpuccRead(0x905c) & 0x8000_0000 != 0;
     }
 
-    /// Stops the GPU and the GMU and puts the power state back.
-    pub fn stop(self: *Session) void {
-        self.unwind();
-    }
 
     fn unwind(self: *Session) void {
         if (self.progress.smmu_up) {
@@ -398,8 +420,8 @@ pub const Session = struct {
     /// Waits until the GPU wrote `fence`. `limit_ns` is a deadline in `timer.nanoseconds` time.
     pub fn waitFence(self: *Session, fence: u32, limit_ns: u64) Error!void {
         while (true) {
-            cache.flushRange(@intFromPtr(&k_memptrs), k_memptrs.len);
-            const done: i32 = @bitCast(memptrs()[gpu.memptrs_fence / 4] -% fence);
+            cache.flushRange(@intFromPtr(&self.memory.memptrs), self.memory.memptrs.len);
+            const done: i32 = @bitCast(self.memptrs()[gpu.memptrs_fence / 4] -% fence);
             if (done >= 0) break;
             if (timer.nanoseconds() >= limit_ns) return error.Timeout;
         }

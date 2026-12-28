@@ -73,11 +73,11 @@ pub const table_words = 6 + queue_count * 12;
 pub const Error = error{ Timeout, BadBlock };
 
 pub fn read(word: u32) u32 {
-    return mmio.read32(base + @as(usize, word) * 4);
+    return mmio.read(u32, base + @as(usize, word) * 4);
 }
 
 pub fn write(word: u32, value: u32) void {
-    mmio.write32(base + @as(usize, word) * 4, value);
+    mmio.write(u32, base + @as(usize, word) * 4, value);
 }
 
 /// Clears and masks the host interrupts. First access to the GMU window.
@@ -88,10 +88,10 @@ pub fn unmask() void {
 
 /// Opens the TCM windows. The TCM copy must come after this.
 pub fn openTcm() u32 {
-    const before = mmio.read32(cx_mem_e4);
+    const before = mmio.read(u32, cx_mem_e4);
     write(reg.falnext, 1);
     write(reg.fal, 1);
-    mmio.write32(cx_mem_e4, 1);
+    mmio.write(u32, cx_mem_e4, 1);
     return before;
 }
 
@@ -230,7 +230,7 @@ pub fn rsccHandshake() Error!void {
     const status = rscc.rscc_base + 0x10;
     const limit = timer.deadline(10_000);
     var result: Error!void = {};
-    while (mmio.read32(status) & (1 << 16) == 0) {
+    while (mmio.read(u32, status) & (1 << 16) == 0) {
         if (timer.expired(limit)) {
             result = error.Timeout;
             break;

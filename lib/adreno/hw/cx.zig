@@ -24,19 +24,19 @@ pub const Error = error{Timeout};
 const poll_limit = 200_000;
 
 fn gccRead(offset: usize) u32 {
-    return mmio.read32(gcc_base + offset);
+    return mmio.read(u32, gcc_base + offset);
 }
 
 fn gccWrite(offset: usize, value: u32) void {
-    mmio.write32(gcc_base + offset, value);
+    mmio.write(u32, gcc_base + offset, value);
 }
 
 pub fn gpuccRead(offset: usize) u32 {
-    return mmio.read32(gpucc_base + offset);
+    return mmio.read(u32, gpucc_base + offset);
 }
 
 fn gpuccWrite(offset: usize, value: u32) void {
-    mmio.write32(gpucc_base + offset, value);
+    mmio.write(u32, gpucc_base + offset, value);
 }
 
 /// Bit 31 of a branch status word means the clock is off.
@@ -117,8 +117,6 @@ pub const clk = struct {
     pub const gpll0_vote: usize = 0x52000;
 };
 
-/// The word that stopped the last poll, for the caller to log.
-pub var last_poll: u32 = 0;
 
 pub fn gccReadWord(offset: usize) u32 {
     return gccRead(offset);
@@ -164,8 +162,8 @@ pub fn configure() void {
 fn pollEquals(offset: usize, mask: u32, want: u32) Error!void {
     var count: u32 = 0;
     while (true) : (count += 1) {
-        last_poll = gpuccRead(offset);
-        if (last_poll & mask == want) return;
+        const value = gpuccRead(offset);
+        if (value & mask == want) return;
         if (count == poll_limit) return error.Timeout;
     }
 }
