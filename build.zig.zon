@@ -1,0 +1,25 @@
+.{
+    .name = .adreno,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.1",
+    .fingerprint = 0xb781f7edd2cb47b3,
+    .dependencies = .{
+        .uefi = .{
+            .url = "git+https://git.lilithsemi.com/LilithSemi/uefi.zig#986da3d3257af14381194a9f6d3305b42ab5c200",
+            .hash = "uefi-0.1.0-1okz4W9QAABRgMd4j0-GeQLna8qyVgujEeAsasKoOP4O",
+        },
+        .darwin = .{
+            .url = "git+https://git.lilithsemi.com/LilithSemi/darwin.zig#86de7ea96e74514c868a43e48427dc1152d728af",
+            .hash = "darwin-0.1.0-HUb5hpw5AwBe1Q4J1ioz4aYd2Z8b_tGjtpUfgDjd6zA8",
+        },
+        .drm = .{
+            .url = "git+https://git.lilithsemi.com/LilithSemi/drm.zig#34d2cf5b757f72dae74c0774e71638f2a3e7ce56",
+            .hash = "drm-0.1.0-ObSCT7oQAQCpca-tWZHYfmieCCrNZdAF4dtBB-F5jr5g",
+        },
+        .dtree = .{
+            .url = "git+https://git.lilithsemi.com/LilithSemi/dtree#63fe0a7292ca2df829bc3d66d86291416c657cd7",
+            .hash = "dtree-0.1.0-76to8F7kAAD-G7jPybrgZuWwvRQV8SmMXQilS86JCIpA",
+        },
+    },
+    .paths = .{ "build.zig.zon", "build.zig", "lib", "examples" },
+}
